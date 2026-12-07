@@ -11,36 +11,64 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SYNC_BRANCH: ci/upstream-sync
     steps:
       - name: Sync fork master
-        id: sync
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           MERGE_TYPE=$(gh api repos/${{ github.repository }}/merge-upstream \
             -f branch=master --jq '.merge_type' 2>/dev/null) || true
-          echo "merge_type=${MERGE_TYPE:-none}" >> $GITHUB_OUTPUT
           echo "merge-upstream: ${MERGE_TYPE:-none}"
 
-      - name: Create sync PR
-        if: steps.sync.outputs.merge_type != 'none'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      # main erlaubt nur lineare Historie, master wird daher nie Vorfahre
+      # von main. Der Rebase überspringt Upstream-Commits, die main schon
+      # per Rebase-Merge enthält (gleicher Patch), und lässt nur neue übrig.
+      - name: Rebase master onto main
+        id: rebase
         run: |
-          EXISTING=$(gh pr list --repo ${{ github.repository }} \
-            --base main --head master --state open \
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "${SYNC_BRANCH}" origin/master
+          git rebase origin/main || {
+            echo "::error::Rebase von master auf main hat Konflikte, Sync von Hand lösen"
+            git rebase --abort
+            exit 1
+          }
+          NEW=$(git rev-list --count origin/main..HEAD)
+          echo "new_commits=${NEW}" >> "$GITHUB_OUTPUT"
+          echo "Neue Upstream-Commits: ${NEW}"
+
+      - name: Push sync branch
+        if: steps.rebase.outputs.new_commits != '0'
+        run: git push --force origin "${SYNC_BRANCH}"
+
+      - name: Create and merge sync PR
+        if: steps.rebase.outputs.new_commits != '0'
+        run: |
+          PR=$(gh pr list --repo ${{ github.repository }} \
+            --base main --head "${SYNC_BRANCH}" --state open \
             --json number --jq '.[0].number')
-          if [ -n "$EXISTING" ]; then
-            echo "Offene Sync-PR #${EXISTING} existiert"
-            exit 0
+          if [ -z "$PR" ]; then
+            SUBJECT=$(git log -1 --format=%s HEAD)
+            PR=$(gh pr create \
+              --repo ${{ github.repository }} \
+              --base main \
+              --head "${SYNC_BRANCH}" \
+              --title "Upstream-Sync: ${SUBJECT}" \
+              --body "Automatischer Sync von gematik/ref-idp-server master.")
           fi
-          SUBJECT=$(gh api repos/${{ github.repository }}/branches/master \
-            --jq '.commit.commit.message' | head -1)
-          PR_URL=$(gh pr create \
-            --repo ${{ github.repository }} \
-            --base main \
-            --head master \
-            --title "Upstream-Sync: ${SUBJECT}" \
-            --body "Automatischer Sync von gematik/ref-idp-server master.")
-          echo "PR erstellt: ${PR_URL}"
-          gh pr merge --auto --merge "${PR_URL}"
+          echo "Sync-PR: ${PR}"
+          gh pr merge --repo ${{ github.repository }} --rebase "${PR}"
+
+      # Ein Merge mit GITHUB_TOKEN löst keinen Push-Lauf aus,
+      # workflow_dispatch ist davon ausgenommen.
+      - name: Start release image build
+        if: steps.rebase.outputs.new_commits != '0'
+        run: gh workflow run build-image.yml --repo ${{ github.repository }} --ref main -f release=true
